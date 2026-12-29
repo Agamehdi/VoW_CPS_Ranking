@@ -6,6 +6,7 @@ No field data is stored here. Every file is uploaded in the sidebar.
 """
 from __future__ import annotations
 
+import functools
 import io
 import re
 import zipfile
@@ -16,7 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import shapefile  # pyshp
 import streamlit as st
-from shapely.geometry import Point, shape
+from shapely.geometry import LineString, Point, box as shapely_box, shape
 from shapely.ops import unary_union
 
 st.set_page_config(page_title="Rumaila | Value of Water", page_icon="💧", layout="wide")
@@ -57,13 +58,18 @@ CSS = f"""
 .kpi .n {{font:400 12px {BODY_FONT}; color:{TEXT};}}
 .wrap {{overflow-x:auto;}}
 table.r {{width:100%; border-collapse:collapse; margin:0; border:0;}}
-table.r th {{font:600 11.5px/1.35 {BODY_FONT}; color:{TEXT}; text-align:right; padding:6px 10px; border:0; border-bottom:1.5px solid {NAVY}; vertical-align:bottom;}}
+table.r th {{font:600 11.5px/1.35 {BODY_FONT}; color:{TEXT}; text-align:right; padding:6px 10px; border:0; border-bottom:1.5px solid {NAVY}; vertical-align:bottom; white-space:nowrap;}}
 table.r td {{font:500 13px {BODY_FONT}; color:{NAVY}; text-align:right; padding:10px 8px; border:0; border-bottom:1px solid {LINE}; white-space:nowrap; font-variant-numeric:tabular-nums;}}
 table.r .left {{text-align:left;}}
 table.r tr:last-child td {{border-bottom:0;}}
 table.r tr.total td {{background:{BAND}; font-weight:700;}}
 table.r td.rank {{font:700 19px {HEAD_FONT}; color:{GREEN}; text-align:left; width:34px;}}
 table.r td.name {{font:700 15px {HEAD_FONT}; text-align:left;}}
+.halves {{display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr)); gap:0 28px; align-items:start;}}
+.halves table.r td {{padding:8px 3px; font-size:12px;}}
+.halves .pill {{padding:3px 7px;}}
+.halves table.r th {{padding:6px 3px; font-size:11px;}}
+.halves table.r td.rank {{font-size:16px; width:28px;}}
 .bar {{display:flex; align-items:center; gap:10px;}}
 .bar i {{display:block; flex:none; height:14px; border-radius:0 4px 4px 0; background:{GREEN};}}
 .bar b {{font:700 15px {HEAD_FONT}; color:{NAVY};}}
@@ -512,9 +518,11 @@ if cps.empty:
     st.stop()
 
 PAGES = ["Overview", "CPS Ranking", "VoW Map", "Manifolds", "Patterns", "Diagnostics", "Data & Method"]
-page = st.segmented_control("Page", PAGES, default="CPS Ranking", key="page", label_visibility="collapsed") or "CPS Ranking"
+nav_slot, deck_slot = st.columns([4, 1], vertical_alignment="center")
+page = nav_slot.segmented_control("Page", PAGES, default="CPS Ranking", key="page", label_visibility="collapsed") or "CPS Ranking"
 PN = PAGES.index(page) + 1
 best, worst = cps.iloc[0], cps.iloc[-1]
+most = "the most: " if len(cps) > 1 else ""
 
 
 # ----------------------------------------------------------------------------
@@ -575,7 +583,7 @@ def page_cps():
     card("CPS by Value of Water", f"Highest first. Injection is compared with the {target_name}.",
          table(["", "CPS", "VoW, stb oil per stb water", "Share of<br>best", "Water<br>cut", "Patterns<br>injecting", "Injection<br>mbd", "Target<br>mbd",
                 "Delivered", "Excess / deficit<br>mbd", "Oil behind<br>deficit, mbd", "VRR"], rows, left=3, classes={0: "rank", 1: "name"}, total=True)
-         + (f'<div class="msg">Closing the {escape(lost["CPS"])} deficit of {fmt(-lost["Gap mbd"])} mbd is worth the most: about '
+         + (f'<div class="msg">Closing the {escape(lost["CPS"])} deficit of {fmt(-lost["Gap mbd"])} mbd is worth {most}about '
             f'{fmt(lost["Oil on gap mbd"])} mbd of supported oil (deficit × VoW).</div>' if lost["Oil on gap mbd"] > 0 else ""))
     html(LEGEND)
 
@@ -614,54 +622,69 @@ def page_cps():
     a, b = st.columns([1.12, 1], gap="medium")
     with a:
         card(f"{sel}: manifolds", "By reservoir, highest VoW first",
-             table(["Manifold", "Reservoir", "VoW", "Injection<br>mbd", "Delivered", "Oil behind<br>deficit, mbd"],
-                   [[escape(x["Manifold"]), escape(x["Reservoir"]), vow_bar(x["VoW"], CEIL, 40), fmt(x["Injection mbd"]),
-                     pill(*status(x["Delivery"])) + f" {fmt(x['Delivery'] * 100, 0, '%')}", fmt(x["Oil on gap mbd"])] for _, x in m.iterrows()], left=3))
+             '<div class="halves">' + table(["Manifold", "Reservoir", "VoW", "Injection<br>mbd", "Delivered", "Oil behind<br>deficit, mbd"],
+                   [[escape(x["Manifold"]), escape(x["Reservoir"]), f"<b>{fmt(x['VoW'], 3)}</b>", fmt(x["Injection mbd"]),
+                     pill(*status(x["Delivery"])) + f" {fmt(x['Delivery'] * 100, 0, '%')}", fmt(x["Oil on gap mbd"])] for _, x in m.iterrows()], left=3) + '</div>')
     with b:
         w = p[(p["Oil on gap mbd"] > 0)].nlargest(8, "Oil on gap mbd")
         body = table(["Pattern", "Reservoir", "VoW", "Deficit<br>mbd", "VRR", "Oil behind<br>deficit, mbd"],
                      [[escape(x["Pattern"]), escape(x["Reservoir"]), fmt(x["VoW"], 3), fmt(-x["Gap mbd"]), fmt(x["VRR"], 2), f"<b>{fmt(x['Oil on gap mbd'], 2)}</b>"]
                       for _, x in w.iterrows()], left=2)
         card(f"{sel}: patterns to bring back to target first", "Deficit × VoW, largest first",
-             body if len(w) else '<div class="cs">No injecting pattern is below target.</div>')
+             f'<div class="halves">{body}</div>' if len(w) else '<div class="cs">No injecting pattern is below target.</div>')
     priority()
     dl = cps[["Rank", "CPS", "VoW", "Water cut", "Injecting", "Patterns", "Oil mbd", "Injection mbd", "Agreed mbd", "RMT mbd", "Gap mbd", "Delivery", "Oil on gap mbd", "VRR", "Margin"]]
     st.download_button("Download CPS ranking (CSV)", dl.to_csv(index=False).encode("utf-8-sig"), "CPS_VoW_ranking.csv", "text/csv")
 
 
-def priority():
+PRIO_NAMES = {"VoW": "VoW", "Margin": "Low pressure margin", "Supported mbd": "Supported oil", "VRR": "Low VRR"}
+# Weights live outside the widgets, so the slides use them from every page
+PRIO_W = {k: st.session_state.get(f"pw_{k}", st.session_state.get("prio_weights", {}).get(k, d))
+          for k, d in {"VoW": 30, "Margin": 30, "Supported mbd": 25, "VRR": 15}.items()}
+st.session_state["prio_weights"] = PRIO_W
+
+
+def priority_groups() -> pd.DataFrame:
     q = work[work["Manifold"].ne("Unmapped")]
     if q.empty:
-        return
+        return pd.DataFrame()
     g = roll(q, ["CPS", "Manifold", "Reservoir"], days, target)
     g = g[g["VoW"].notna()].copy()
-    if g.empty:
-        return
-    area = st.container()
-    with st.expander("Priority score weights and rows"):
-        n = st.radio("Rows", ["Top 10", "All"], horizontal=True, key="prio_n")
-        st.caption("Each group is ranked against the others on four measures. High VoW, high supported oil, low pressure margin and low VRR raise the score.")
-        c = st.columns(4)
-        w = {"VoW": c[0].number_input("VoW", 0, 100, 30, 5), "Margin": c[1].number_input("Low pressure margin", 0, 100, 30, 5),
-             "Supported mbd": c[2].number_input("Supported oil", 0, 100, 25, 5), "VRR": c[3].number_input("Low VRR", 0, 100, 15, 5)}
-    if not sum(w.values()):
-        w = {k: 1 for k in w}
+    w = PRIO_W if sum(PRIO_W.values()) else {k: 1 for k in PRIO_W}
     num, den = 0.0, 0.0
     for k, wt in w.items():
         s = g[k].rank(pct=True, ascending=k in ("VoW", "Supported mbd"))
         num, den = num + s.fillna(0) * wt, den + s.notna() * wt
     g["Score"] = 100 * num / den.where(den > 0)
     g["Missing"] = den < sum(w.values())
-    g = g.sort_values("Score", ascending=False).reset_index(drop=True)
+    return g.sort_values("Score", ascending=False).reset_index(drop=True)
+
+
+def priority():
+    g = priority_groups()
+    if g.empty:
+        return
+    area = st.container()
+    with st.expander("Priority score weights and rows"):
+        n = st.radio("Rows", ["All", "Top 10"], horizontal=True, key="prio_n")
+        st.caption("Each group is ranked against the others on four measures. High VoW, high supported oil, low pressure margin and low VRR raise the score.")
+        for c, (k, name) in zip(st.columns(4), PRIO_NAMES.items()):
+            c.number_input(name, 0, 100, PRIO_W[k], 5, key=f"pw_{k}")
     view = g.head(10) if n == "Top 10" else g
+
+    def half(q):
+        return table(["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil<br>mbd", "Margin<br>psi", "VRR", "Delivered"],
+                     [[str(i + 1), escape(x["CPS"]), escape(x["Manifold"]), escape(x["Reservoir"]), f"<b>{fmt(x['Score'], 0)}{'*' if x['Missing'] else ''}</b>",
+                       fmt(x["VoW"], 3), fmt(x["Supported mbd"]), fmt(x["Margin"], 0), fmt(x["VRR"], 2),
+                       pill(fmt(x["Delivery"] * 100, 0, "%"), status(x["Delivery"])[1])] for i, x in q.iterrows()], left=4, classes={0: "rank"})
+    cut = (len(view) + 1) // 2
     with area:
-        card("Water injection priority: CPS, manifold and reservoir", f"{len(g)} groups. Score 0 to 100, relative to the groups shown by the filters.",
-         table(["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Supported oil<br>mbd", "Pressure above<br>bubble point, psi", "VRR", "Delivered"],
-               [[str(i + 1), escape(x["CPS"]), escape(x["Manifold"]), escape(x["Reservoir"]), f"<b>{fmt(x['Score'], 0)}{'*' if x['Missing'] else ''}</b>",
-                 fmt(x["VoW"], 3), fmt(x["Supported mbd"]), fmt(x["Margin"], 0), fmt(x["VRR"], 2),
-                 pill(*status(x["Delivery"])) + f" {fmt(x['Delivery'] * 100, 0, '%')}"] for i, x in view.iterrows()], left=4, classes={0: "rank"})
-         + ('<div class="cs">* Pressure or VRR is missing; the score uses the remaining measures.</div>' if view["Missing"].any() else "")
-         + '<div class="cs" style="margin:8px 0 0">A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates.</div>')
+        card("Water injection priority: CPS, manifold and reservoir",
+             f"{len(g)} groups. Score 0 to 100, relative to the groups shown by the filters. Oil = supported oil. Margin = pressure above bubble point. "
+             "Delivered: red deficit, green on target, blue excess.",
+             f'<div class="halves">{half(view.iloc[:cut])}{half(view.iloc[cut:]) if len(view) > 1 else ""}</div>'
+             + ('<div class="cs">* Pressure or VRR is missing; the score uses the remaining measures.</div>' if view["Missing"].any() else "")
+             + '<div class="cs" style="margin:8px 0 0">A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates.</div>')
 
 
 # ----------------------------------------------------------------------------
@@ -728,6 +751,8 @@ def page_map():
         if div:
             hi = max(abs(lo), abs(hi), .01)
             lo = -hi
+        if col == "VoW" and hi - lo < .1:  # nearly equal values must not look far apart
+            lo, hi = (lo + hi) / 2 - .05, (lo + hi) / 2 + .05
         if hi - lo < 1e-9:
             hi = lo + 1e-6 + abs(lo) * .01
     else:
@@ -1041,6 +1066,462 @@ def page_method():
         st.success("No findings.")
     st.download_button("Download everything (Excel)", excel_export(qc), "Rumaila_VoW_results.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+
+
+# ----------------------------------------------------------------------------
+# PowerPoint deck in the Rumaila Light format: native shapes, tables and charts
+# ----------------------------------------------------------------------------
+def build_deck(prio: pd.DataFrame) -> bytes:
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData, XyChartData
+    from pptx.dml.color import RGBColor
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_MARKER_STYLE, XL_TICK_LABEL_POSITION
+    from pptx.enum.dml import MSO_THEME_COLOR as TC
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.oxml import parse_xml
+    from pptx.oxml.ns import qn
+    from pptx.util import Inches, Pt
+    A = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+    L, C, R = PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT
+    THEME = {CARD: TC.BACKGROUND_1, NAVY: TC.TEXT_1, BG: TC.BACKGROUND_2, TEXT: TC.TEXT_2, GREEN: TC.ACCENT_1, RED: TC.ACCENT_2, BLUE: TC.ACCENT_3,
+             RES_COLORS["Main Pay"]: TC.ACCENT_4, RES_COLORS["Upper Shale"]: TC.ACCENT_5, BAND: TC.ACCENT_6}
+    HEAD = "+mj-lt"
+    PILLS = {"pd": RED, "po": GREEN, "pe": BLUE, "pn": "#6E7C87"}
+
+    def paint(colour, hex_):
+        if hex_ in THEME:
+            colour.theme_color = THEME[hex_]
+        else:
+            colour.rgb = RGBColor.from_string(hex_.lstrip("#"))
+
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    layout = next(x for x in prs.slide_layouts if x.name == "Title Only")
+    for x in list(prs.slide_layouts):
+        if x is not layout and x.name != "Title Only":
+            prs.slide_layouts.remove(x)
+    theme = prs.slide_master.part.part_related_by(RT.THEME)
+    t = etree.fromstring(theme.blob)
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    t.set("name", "Rumaila Light")
+    for tag, hex_ in {"dk1": NAVY, "lt1": CARD, "dk2": TEXT, "lt2": BG, "accent1": GREEN, "accent2": RED, "accent3": BLUE, "accent4": RES_COLORS["Main Pay"],
+                      "accent5": RES_COLORS["Upper Shale"], "accent6": BAND, "hlink": BLUE, "folHlink": TEXT}.items():
+        e = t.find(f".//a:clrScheme/a:{tag}", ns)
+        for ch in list(e):
+            e.remove(ch)
+        etree.SubElement(e, qn("a:srgbClr")).set("val", hex_.lstrip("#"))
+    for kind, f in (("majorFont", "Space Grotesk"), ("minorFont", "Inter")):
+        t.find(f".//a:{kind}/a:latin", ns).set("typeface", f)
+    theme._blob = etree.tostring(t, xml_declaration=True, encoding="UTF-8", standalone=True)
+    bgf = prs.slide_master.background.fill
+    bgf.solid()
+    paint(bgf.fore_color, BG)
+    for holder in (prs.slide_master, layout):
+        for ph in list(holder.placeholders):
+            if ph.placeholder_format.type == 1 or "Title" in ph.name:
+                ph.left, ph.top, ph.width, ph.height = Inches(.5), Inches(.66), Inches(9.4), Inches(.98)
+                tf = ph.text_frame
+                tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                tf.vertical_anchor, tf.word_wrap = MSO_ANCHOR.TOP, True
+            else:
+                ph._element.getparent().remove(ph._element)
+    rpr = prs.slide_master._element.find(".//" + qn("p:titleStyle") + "/" + qn("a:lvl1pPr"))
+    rpr.set("algn", "l")
+    d = rpr.find(qn("a:defRPr"))
+    d.set("sz", "2800")
+    d.set("b", "1")
+
+    def put(par, text, size, colour=NAVY, bold=False, font=None, space=None):
+        r = par.add_run()
+        r.text, r.font.size, r.font.bold = str(text), Pt(size), bold
+        paint(r.font.color, colour)
+        if font:
+            r.font.name = font
+        if space:
+            r._r.get_or_add_rPr().set("spc", str(space))
+        return r
+
+    def text(sl, x, y, w, h, s, size=12, colour=NAVY, bold=False, font=None, align=L, anchor=MSO_ANCHOR.TOP, space=None):
+        b = sl.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tf = b.text_frame
+        tf.word_wrap, tf.vertical_anchor = True, anchor
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.paragraphs[0].alignment = align
+        put(tf.paragraphs[0], s, size, colour, bold, font, space)
+        return b
+
+    def box(sl, x, y, w, h, colour=CARD, radius=.1, shadow=True, name="Card"):
+        s = sl.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
+        s.adjustments[0] = min(.5, radius / min(w, h))
+        s.fill.solid()
+        paint(s.fill.fore_color, colour)
+        s.line.fill.background()
+        s.name = name
+        s._element.remove(s._element.find(qn("p:style")))
+        s._element.spPr.append(parse_xml(
+            f'<a:effectLst {A}><a:outerShdw blurRad="127000" dist="25400" dir="5400000" rotWithShape="0"><a:srgbClr val="12324A"><a:alpha val="12000"/></a:srgbClr></a:outerShdw></a:effectLst>'
+            if shadow else f"<a:effectLst {A}/>"))
+        return s
+
+    def chip(sl, x, y, label, cls, w=.9):
+        s = box(sl, x, y, w, .24, PILLS[cls], .12, False, "Pill")
+        tf = s.text_frame
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor, tf.word_wrap = MSO_ANCHOR.MIDDLE, False
+        tf.paragraphs[0].alignment = C
+        put(tf.paragraphs[0], label, 11, CARD, True)
+
+    count = [0]
+
+    def slide(top, title, note, notes="", legend=True):
+        count[0] += 1
+        sl = prs.slides.add_slide(layout)
+        sl.shapes.title.text_frame.text = title
+        text(sl, .5, .36, 9, .26, top.upper(), 12.5, GREEN, True, HEAD, space=200)
+        text(sl, 10.0, .40, 2.83, .9, note, 11, TEXT, align=R)
+        if legend:
+            box(sl, .5, 6.5, 12.333, .36, BAND, .08, False, "Legend")
+            for x, lab, cls, desc in ((.66, "Deficit", "pd", "below 95% of target"), (3.4, "On target", "po", "95 to 105%"), (5.6, "Excess", "pe", "above 105%")):
+                chip(sl, x, 6.56, lab, cls, .92)
+                text(sl, x + 1.0, 6.56, 1.8, .24, desc, 11, anchor=MSO_ANCHOR.MIDDLE)
+            text(sl, 7.8, 6.56, 4.9, .24, "VoW = oil supported per barrel of injected water", 11, anchor=MSO_ANCHOR.MIDDLE)
+        text(sl, .5, 7.04, 9, .22, f"Rumaila  ·  Pattern waterflood  ·  {top}", 11, TEXT)
+        n = text(sl, 11.8, 7.04, 1.033, .22, "", 11, TEXT, align=R)
+        p = n.text_frame.paragraphs[0]._p
+        for r in p.findall(qn("a:r")):
+            p.remove(r)
+        p.insert(1 if p.find(qn("a:pPr")) is not None else 0, parse_xml(
+            f'<a:fld {A} id="{{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}}" type="slidenum"><a:rPr lang="en-GB" sz="1100"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill></a:rPr><a:t>{count[0]}</a:t></a:fld>'))
+        if notes:
+            sl.notes_slide.notes_text_frame.text = notes
+        return sl
+
+    def heading(sl, x, y, w, s, sub=""):
+        text(sl, x, y, w, .28, s, 14, NAVY, True, HEAD)
+        if sub:
+            text(sl, x, y + .29, w, .22, sub, 11, TEXT)
+
+    def grid(sl, x, y, widths, headers, rows, rowh=.3, size=11.5, left=1, first=None):
+        """Native table. A cell is text or (text, colour, bold)."""
+        gf = sl.shapes.add_table(len(rows) + 1, len(headers), Inches(x), Inches(y), Inches(sum(widths)), Inches(.42 + rowh * len(rows)))
+        tb = gf.table
+        pr = tb._tbl.tblPr
+        for k in ("bandRow",):
+            pr.set(k, "0")
+        sid = pr.find(qn("a:tableStyleId"))
+        if sid is not None:
+            sid.text = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"  # No Style, No Grid
+        for i, w in enumerate(widths):
+            tb.columns[i].width = Inches(w)
+        tb.rows[0].height = Inches(.42)
+        for ri, row in enumerate([headers] + rows):
+            if ri:
+                tb.rows[ri].height = Inches(rowh)
+            for ci, v in enumerate(row):
+                c = tb.cell(ri, ci)
+                s, colour, bold = v if isinstance(v, tuple) else (v, TEXT if ri == 0 else NAVY, ri == 0)
+                c.margin_left = c.margin_right = Inches(.05)
+                c.margin_top = c.margin_bottom = Inches(.01)
+                c.vertical_anchor = MSO_ANCHOR.BOTTOM if ri == 0 else MSO_ANCHOR.MIDDLE
+                p = c.text_frame.paragraphs[0]
+                p.alignment = L if ci < left else R
+                big = ri and ci == first
+                put(p, s, 11 if ri == 0 else (size + 1 if big else size), GREEN if big else colour, bold or bool(big), HEAD if big else None)
+                tc = c._tc.get_or_add_tcPr()
+                ln = parse_xml(f'<a:lnB {A} w="{15875 if ri == 0 else 6350}"><a:solidFill><a:srgbClr val="{(NAVY if ri == 0 else LINE)[1:]}"/></a:solidFill></a:lnB>')
+                tc.insert(0, ln)
+        return tb
+
+    def tint(r):
+        name, cls = status(r["Delivery"])
+        return (fmt(r["Delivery"] * 100, 0, "%"), PILLS[cls], True)
+
+    def axes(ch, vfmt="#,##0", vgrid=True, vtitle=None, ctitle=None):
+        ch.font.size, ch.font.name = Pt(11), "+mn-lt"
+        paint(ch.font.color, TEXT)
+        for ax, ti in ((ch.value_axis, vtitle), (ch.category_axis, ctitle)):
+            ax.format.line.color.rgb = RGBColor.from_string(LINE[1:])
+            ax.has_major_gridlines = False
+            if ti:
+                ax.has_title = True
+                ax.axis_title.text_frame.text = ti
+                r = ax.axis_title.text_frame.paragraphs[0].runs[0]
+                r.font.size, r.font.bold = Pt(11), False
+        ch.value_axis.tick_labels.number_format, ch.value_axis.tick_labels.number_format_is_linked = vfmt, False
+        if vgrid:
+            ch.value_axis.has_major_gridlines = True
+            ch.value_axis.major_gridlines.format.line.color.rgb = RGBColor.from_string(LINE[1:])
+
+    def bars(sl, x, y, w, h, cats, series, nfmt, horizontal=False, colours=None, legend=False, gap=45):
+        """series: [(name, values, colour)]; colours: one colour per point of a single series."""
+        cd = CategoryChartData(number_format=nfmt)
+        cd.categories = list(cats)
+        for n, v, _ in series:
+            cd.add_series(n, [None if pd.isna(q) else float(q) for q in v])
+        gf = sl.shapes.add_chart(XL_CHART_TYPE.BAR_CLUSTERED if horizontal else XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(x), Inches(y), Inches(w), Inches(h), cd)
+        ch = gf.chart
+        ch.has_title = False
+        axes(ch, vgrid=False)
+        ch.value_axis.visible = False
+        ch.has_legend = legend
+        if legend:
+            ch.legend.position, ch.legend.include_in_layout = XL_LEGEND_POSITION.TOP, False
+        pl = ch.plots[0]
+        pl.gap_width, pl.overlap, pl.vary_by_categories = gap, -5 if len(series) > 1 else 0, False
+        pl.has_data_labels = True
+        dl = pl.data_labels
+        dl.number_format, dl.number_format_is_linked, dl.position = nfmt, False, XL_LABEL_POSITION.OUTSIDE_END
+        dl.font.size = Pt(11)
+        paint(dl.font.color, NAVY)
+        if horizontal:
+            ch.category_axis.reverse_order = True
+        ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+        for s, (_, v, colr) in zip(pl.series, series):
+            s.invert_if_negative = False
+            s.format.fill.solid()
+            paint(s.format.fill.fore_color, colr)
+            for i, c in enumerate(colours or []):
+                f = s.points[i].format.fill
+                f.solid()
+                paint(f.fore_color, c)
+        return ch
+
+    basis = (f"Rates are averages over {days} days. Target: {target_name}. VoW counts patterns with injection only; oil and offtake are summed first, then divided. "
+             "VoW depends on water cut and Bo only, so read it together with VRR, pressure and delivery against target. "
+             "Bo used (rb/stb): " + ", ".join(f"{k} {v:.2f}" for k, v in bo.items()) + ".")
+    tname = target_name.replace("target", "").strip()
+    scope = "" if set(f_res) == set(all_res) and set(f_cps) == set(all_cps) else f" Filter: {', '.join(f_res)}; {', '.join(f_cps)}."
+
+    # 1 Overview -------------------------------------------------------------
+    title = (f"Injection is at {fmt(field['Delivery'] * 100, 0)}% of the {target_name}, {fmt(abs(field['Gap mbd']), 0)} mbd {'short' if field['Gap mbd'] < 0 else 'above'}"
+             if pd.notna(field["Delivery"]) else "Pattern waterflood overview")
+    sl = slide("Overview", title, f"{len(work)} patterns, {int(field['Injecting'])} with injection. Average rates over {days} days.{scope}", basis)
+    wc_all = field["Water"] / (field["Oil"] + field["Water"]) if field["Oil"] + field["Water"] else np.nan
+    for i, (l, v, u) in enumerate([("Produced oil", fmt(field["Oil mbd"], 0), "mbd"), ("Water cut", fmt(wc_all * 100, 0), "%"), ("Injected water", fmt(field["Injection mbd"], 0), "mbd"),
+                                   ("Agreed target", fmt(field["Agreed mbd"], 0), "mbd"), ("RMT target", fmt(field["RMT mbd"], 0), "mbd"), ("Value of Water", fmt(field["VoW"], 3), "stb/stb")]):
+        x = .5 + i * 2.0777
+        box(sl, x, 1.75, 1.944, .98)
+        text(sl, x + .16, 1.86, 1.7, .22, l, 11, TEXT)
+        b = text(sl, x + .16, 2.1, 1.72, .45, v, 24, NAVY, True, HEAD)
+        put(b.text_frame.paragraphs[0], " " + u, 11, TEXT)
+    box(sl, .5, 2.93, 12.333, 3.38)
+    heading(sl, .72, 3.07, 8, "Oil, produced water and injection by CPS", "Average rate, mbd, all patterns")
+    c = roll(work, ["CPS"], days, target).sort_values("CPS", key=lambda s: s.map(cps_no))
+    bars(sl, .65, 3.55, 12.0, 2.7, c["CPS"], [("Produced oil", c["Oil mbd"], GREEN), ("Produced water", c["Water mbd"], "#7FB2D6"), ("Injected water", c["Injection mbd"], BLUE)],
+         "#,##0", legend=True, gap=60)
+
+    # 2 CPS ranking ----------------------------------------------------------
+    lost = cps.loc[cps["Oil on gap mbd"].idxmax()]
+    sl = slide("CPS ranking", f"{best['CPS']} gives the most oil per barrel of water, {worst['CPS']} the least" if len(cps) > 1 else f"{best['CPS']}: VoW {best['VoW']:.3f}",
+               f"Patterns with injection only; {idle} without injection are left out of VoW.{scope}", basis)
+    box(sl, .5, 1.75, 5.0, 4.56)
+    heading(sl, .72, 1.9, 4.5, "Value of Water by CPS", "stb oil per stb water, highest first")
+    bars(sl, .6, 2.4, 4.75, 3.8, cps["CPS"], [("VoW", cps["VoW"], GREEN)], "0.000", horizontal=True)
+    box(sl, 5.7, 1.75, 7.133, 4.56)
+    heading(sl, 5.92, 1.9, 6.6, f"Injection against the {target_name}", "Rates in mbd")
+    many = len(cps) > 8
+    grid(sl, 5.87, 2.32, [.42, .8, .85, .95, .95, 1.0, 1.0, .83], ["", "CPS", "Water cut", "Injection", "Target", "Delivered", "Oil behind deficit", "VRR"],
+         [[str(r["Rank"]), (r["CPS"], NAVY, True), fmt(r["Water cut"] * 100, 0, "%"), fmt(r["Injection mbd"]), fmt(r["Target mbd"]), tint(r), fmt(r["Oil on gap mbd"]), fmt(r["VRR"], 2)]
+          for _, r in cps.iterrows()] +
+         [["", ("All", NAVY, True)] + [(v, NAVY, True) for v in (fmt(field["Water cut"] * 100, 0, "%"), fmt(field["Injection mbd"]), fmt(field["Target mbd"]))] + [tint(field), (fmt(field["Oil on gap mbd"]), NAVY, True), (fmt(field["VRR"], 2), NAVY, True)]],
+         rowh=.27 if many else .36, size=11 if many else 12, left=2, first=0)
+    if lost["Oil on gap mbd"] > 0:
+        text(sl, 5.92, 5.78, 6.7, .45, f"Closing the {lost['CPS']} deficit of {fmt(-lost['Gap mbd'])} mbd is worth {most}about {fmt(lost['Oil on gap mbd'])} mbd of supported oil.",
+             12.5, NAVY, True, anchor=MSO_ANCHOR.MIDDLE)
+
+    # 3 Deficit --------------------------------------------------------------
+    short = cps.loc[cps["Gap mbd"].idxmin()]
+    w = pat[pat["Oil on gap mbd"] > 0].nlargest(10, "Oil on gap mbd")
+    sl = slide("Injection deficit", f"{short['CPS']} has {'the largest' if len(cps) > 1 else 'an'} injection deficit{':' if len(cps) > 1 else ' of'} {fmt(-short['Gap mbd'])} mbd" if short["Gap mbd"] < 0 else f"Every CPS is at or above its {target_name}",
+               f"Compared with the {target_name}. Oil behind deficit = deficit × VoW.{scope}", basis)
+    box(sl, .5, 1.75, 5.0, 4.56)
+    heading(sl, .72, 1.9, 4.5, f"Excess or deficit against {tname}", "mbd, in VoW order")
+    bars(sl, .6, 2.4, 4.75, 3.8, cps["CPS"], [("Excess / deficit", cps["Gap mbd"], RED)], "+0.0;-0.0;0.0", horizontal=True, colours=[RED if v < 0 else BLUE for v in cps["Gap mbd"]])
+    box(sl, 5.7, 1.75, 7.133, 4.56)
+    heading(sl, 5.92, 1.9, 6.6, "Patterns to bring back to target first", "Largest oil behind deficit first, rates in mbd")
+    if len(w):
+        grid(sl, 5.87, 2.42, [.42, 1.95, 1.2, .8, .8, .68, .95], ["", "Pattern", "Reservoir", "VoW", "Deficit", "VRR", "Oil behind deficit"],
+             [[str(i), (r["Pattern"], NAVY, True), r["Reservoir"], fmt(r["VoW"], 3), (fmt(-r["Gap mbd"]), RED, True), fmt(r["VRR"], 2), fmt(r["Oil on gap mbd"], 1)] for i, (_, r) in enumerate(w.iterrows(), 1)],
+             rowh=.29, left=3, first=0)
+        text(sl, 5.92, 5.87, 6.7, .34, f"These {len(w)} patterns hold {fmt(w['Oil on gap mbd'].sum())} mbd of supported oil.", 12.5, NAVY, True, anchor=MSO_ANCHOR.MIDDLE)
+    else:
+        text(sl, 5.92, 2.6, 6.5, .3, "No injecting pattern is below target.", 12)
+
+    # 4 Reservoir mix --------------------------------------------------------
+    cr = roll(work, ["CPS", "Reservoir"], days, target)
+    rs = roll(work, ["Reservoir"], days, target).sort_values("VoW", ascending=False)
+    rs = rs[rs["VoW"].notna()]
+    if len(rs) > 1:
+        sl = slide("What drives each CPS", f"{rs.iloc[0]['Reservoir']} has the highest VoW, {rs.iloc[-1]['Reservoir']} the lowest",
+                   f"The reservoir mix explains much of the difference between CPS.{scope}", basis)
+        box(sl, .5, 1.75, 7.6, 4.56)
+        heading(sl, .72, 1.9, 7, "Value of Water by CPS and reservoir", "stb oil per stb water")
+        pv = cr.pivot(index="CPS", columns="Reservoir", values="VoW").reindex(list(cps["CPS"]))
+        bars(sl, .6, 2.4, 7.4, 3.8, pv.index, [(r, pv[r], RES_COLORS.get(r, OTHER_COLOR)) for r in [*[k for k in RES_COLORS if k in pv], *[k for k in pv if k not in RES_COLORS]] if pv[r].notna().any()],
+             ".00", legend=True, gap=35)
+        box(sl, 8.3, 1.75, 4.533, 4.56)
+        heading(sl, 8.52, 1.9, 4, "By reservoir")
+        y = 2.35
+        for _, r in rs.head(4).iterrows():
+            nm, cls = status(r["Delivery"])
+            text(sl, 8.52, y, 2.6, .28, r["Reservoir"], 13, NAVY, True)
+            text(sl, 11.2, y - .04, 1.43, .36, fmt(r["VoW"], 3), 19, GREEN, True, HEAD, R)
+            text(sl, 8.52, y + .3, 4.1, .24, f"{fmt(r['Injection mbd'], 0)} mbd injected, water cut {fmt(r['Water cut'] * 100, 0, '%')}, VRR {fmt(r['VRR'], 2)}", 11, TEXT)
+            chip(sl, 8.52, y + .58, nm, cls, .98)
+            text(sl, 9.6, y + .58, 3, .24, f"{fmt(r['Delivery'] * 100, 0, '%')} of {target_name}", 11, NAVY, anchor=MSO_ANCHOR.MIDDLE)
+            y += 1.0 if len(rs) > 3 else 1.28
+
+    # 5 Maps -----------------------------------------------------------------
+    panels = [s for s in shapes if s["kind"] == "panel"]
+    for res in [r for r in ["Mishrif", "Upper Shale"] if any(s["kind"] == "pattern" and s["res"] == r for s in shapes)]:
+        here = work[work["Reservoir"] == res]
+        pan = roll(here[here["Panel"].ne("")], ["Panel"], days, target) if here["Panel"].ne("").any() else pd.DataFrame(columns=["Panel", "VoW"])
+        pan = pan[pan["VoW"].notna()].sort_values("VoW", ascending=False)
+        if pan.empty:
+            continue
+        polys = [s for s in shapes if s["kind"] == "pattern" and s["res"] == res]
+        linked = here[here["Shape ID"].notna()]
+        ids = roll(linked, ["Shape ID"], days, target).set_index("Shape ID")["VoW"].dropna() if len(linked) else pd.Series(dtype=float)
+        by_pat = len(ids) > 0
+        vals = ids if by_pat else pan.set_index("Panel")["VoW"]
+        lo, hi = (vals.quantile(.02), vals.quantile(.98)) if len(vals) >= 12 else (vals.min(), vals.max())
+        if hi - lo < .1:  # nearly equal values must not look far apart
+            lo, hi = (lo + hi) / 2 - .05, (lo + hi) / 2 + .05
+        ttl = f"{res} VoW: highest in Panel {pan.iloc[0]['Panel']}, lowest in {pan.iloc[-1]['Panel']}" if len(pan) > 1 else f"{res}: VoW is {pan.iloc[0]['VoW']:.3f} in Panel {pan.iloc[0]['Panel']}"
+        sl = slide("Value of Water map", ttl, ((f"{len(linked)} of {len(here)} patterns are placed on the map." if by_pat else "Coloured by panel. Pattern outlines are shown without their own values.") + scope), basis)
+        box(sl, .5, 1.75, 4.7, 4.56)
+        x0, y0, x1, y1 = unary_union([s["geo"].envelope for s in (polys if by_pat else panels or polys)]).bounds
+        area = panels
+        if by_pat:  # zoom to the patterns and cut the panels at the frame
+            m_ = .06 * (y1 - y0)
+            x0, y0, x1, y1 = x0 - 2 * m_, y0 - m_ / 2, x1 + 2 * m_, y1 + m_ / 2
+            frame = shapely_box(x0, y0, x1, y1)
+            area = [{**s, "geo": s["geo"].intersection(frame)} for s in panels if s["geo"].intersection(frame).area > 0]
+        k = min(4.1 / (y1 - y0), 3.5 / (x1 - x0))
+        ox, oy = .95 + (4.05 - k * (x1 - x0)) / 2, 1.88 + (4.1 - k * (y1 - y0)) / 2
+        grp = sl.shapes.add_group_shape()
+        grp.name = f"{res} map"
+
+        def poly(g, fill, line, width):
+            for part in getattr(g, "geoms", [g]):
+                pts = [(ox + (a - x0) * k, oy + (y1 - b) * k) for a, b in part.exterior.coords]
+                fb = grp.shapes.build_freeform(int(pts[0][0] * 914400), int(pts[0][1] * 914400), scale=1.0)
+                fb.add_line_segments([(int(a * 914400), int(b * 914400)) for a, b in pts[1:]], close=True)
+                s = fb.convert_to_shape()
+                s._element.remove(s._element.find(qn("p:style")))
+                if fill:
+                    s.fill.solid()
+                    s.fill.fore_color.rgb = RGBColor.from_string(fill[1:])
+                else:
+                    s.fill.background()
+                s.line.color.rgb, s.line.width = RGBColor.from_string(line[1:]), Pt(width)
+        shade = lambda v: "#F3F4F0" if v is None or pd.isna(v) else scale_rgb(SEQ, (v - lo) / (hi - lo))
+        if by_pat:
+            for s in polys:
+                v = vals.get(s["id"])
+                poly(s["geo"], shade(v), "#FFFFFF" if v is not None else "#C9D0CC", .5)
+            for s in area:
+                poly(s["geo"], None, NAVY, 1)
+        else:
+            for s in area:
+                poly(s["geo"], shade(vals.get(s["name"])), NAVY, 1)
+            for s in polys:
+                poly(s["geo"], None, "#9DB0A6", .4)
+        for s in area:
+            cy = s["geo"].centroid.y
+            if by_pat and s["geo"].bounds[3] - s["geo"].bounds[1] < .035 * (y1 - y0):
+                continue
+            edge = min((p[0] for g in getattr(s["geo"], "geoms", [s["geo"]]) for p in g.intersection(LineString([(x0 - 1, cy), (x1 + 1, cy)])).coords), default=x0)
+            text(sl, ox + (edge - x0) * k - .86, oy + (y1 - cy) * k - .12, .8, .24, s["name"], 11, NAVY, True, HEAD, R, MSO_ANCHOR.MIDDLE)
+            v = vals.get(s["name"]) if not by_pat else None
+            if v is not None:
+                q = s["geo"].centroid
+                dark = (v - lo) / (hi - lo) > .62
+                text(sl, ox + (q.x - x0) * k - .35, oy + (y1 - q.y) * k - .12, .7, .24, fmt(v, 3), 11, CARD if dark else NAVY, True, None, C, MSO_ANCHOR.MIDDLE)
+        for i in range(5):
+            b = box(sl, 1.75 + i * .42, 6.05, .42, .11, "#FFFFFF", 0.001, False, "Scale")
+            b.fill.fore_color.rgb = RGBColor.from_string(scale_rgb(SEQ, i / 4)[1:])
+        text(sl, .72, 5.99, .95, .22, fmt(lo, 3), 11, TEXT, align=R)
+        text(sl, 3.93, 5.99, .95, .22, fmt(hi, 3), 11, TEXT)
+        box(sl, 5.4, 1.75, 3.75, 4.56)
+        heading(sl, 5.62, 1.9, 3.3, "By panel", "Highest VoW first")
+        grid(sl, 5.55, 2.4, [.65, .75, .95, 1.1], ["Panel", "VoW", "Injection mbd", "Delivered"],
+             [[(r["Panel"], NAVY, True), (fmt(r["VoW"], 3), NAVY, True), fmt(r["Injection mbd"]), tint(r)] for _, r in pan.iterrows()], rowh=.36, size=12)
+        box(sl, 9.35, 1.75, 3.483, 4.56)
+        pp = pat[(pat["Reservoir"] == res) & pat["VoW"].gt(0)].sort_values("VoW", ascending=False)
+        n5 = min(5, len(pp) // 2)
+        for y, ti, q in ((1.9, "Highest VoW patterns", pp.head(n5)), (4.1, "Lowest VoW patterns", pp.tail(n5).iloc[::-1])):
+            heading(sl, 9.57, y, 3.1, ti)
+            for i, (_, r) in enumerate(q.iterrows()):
+                text(sl, 9.57, y + .36 + i * .33, 2.2, .26, r["Pattern"], 11.5, NAVY, anchor=MSO_ANCHOR.MIDDLE)
+                nm, cls = status(r["Delivery"])
+                chip(sl, 11.92, y + .37 + i * .33, fmt(r["VoW"], 3), cls, .72)
+
+    # 6 Opportunity cross-plot ----------------------------------------------
+    p = pat[pat["VoW"].notna() & pat["Gap mbd"].notna()]
+    hit = p[(p["VoW"] > field["VoW"]) & (p["Delivery"] < .95)]
+    if len(p) > 2:
+        sl = slide("Where extra water helps most", f"{len(hit)} patterns have high VoW and an injection deficit", f"One dot is one pattern. High VoW = above {field['VoW']:.3f}.{scope}", basis, legend=False)
+        box(sl, .5, 1.75, 8.0, 5.05)
+        heading(sl, .72, 1.9, 7, "VoW against injection excess or deficit", "Right and low: high VoW and far below target")
+        cd = XyChartData()
+        rr = [r for r in RES_COLORS if r in set(p["Reservoir"])] + sorted(set(p["Reservoir"]) - set(RES_COLORS))
+        for r in rr:
+            s = cd.add_series(r)
+            for _, q in p[p["Reservoir"] == r].iterrows():
+                s.add_data_point(float(q["VoW"]), float(q["Gap mbd"]))
+        ch = sl.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER, Inches(.62), Inches(2.4), Inches(7.75), Inches(4.3), cd).chart
+        ch.has_title = False
+        axes(ch, "+0;-0;0", True, "Excess / deficit, mbd", "VoW, stb/stb")
+        ch.has_legend = True
+        ch.legend.position, ch.legend.include_in_layout = XL_LEGEND_POSITION.TOP, False
+        ch.category_axis.tick_labels.number_format, ch.category_axis.tick_labels.number_format_is_linked = "0.0", False
+        ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+        ch.category_axis.minimum_scale = np.floor(p["VoW"].min() * 10) / 10
+        ch.category_axis.maximum_scale = np.ceil(p["VoW"].max() * 10 + .01) / 10
+        ch.category_axis.major_unit = .1
+        for s, r in zip(ch.plots[0].series, rr):
+            s.format.line.fill.background()
+            s.marker.style, s.marker.size = XL_MARKER_STYLE.CIRCLE, 8
+            s.marker.format.fill.solid()
+            paint(s.marker.format.fill.fore_color, RES_COLORS.get(r, OTHER_COLOR))
+            paint(s.marker.format.line.color, CARD)
+        box(sl, 8.7, 1.75, 4.133, 5.05)
+        heading(sl, 8.92, 1.9, 3.7, "Best candidates", "High VoW, below target, largest deficit × VoW")
+        q = hit.nlargest(10, "Oil on gap mbd")
+        if len(q):
+            grid(sl, 8.87, 2.5, [1.8, .65, .7, .65], ["Pattern", "VoW", "Deficit mbd", "VRR"],
+                 [[(r["Pattern"], NAVY, True), fmt(r["VoW"], 3), (fmt(-r["Gap mbd"]), RED, True), fmt(r["VRR"], 2)] for _, r in q.iterrows()], rowh=.33)
+
+    # 7 Priority -------------------------------------------------------------
+    for start in range(0, len(prio), 30):
+        part = prio.iloc[start:start + 30]
+        half = (len(part) + 1) // 2
+        a = prio.iloc[0]
+        sl = slide("Water injection priority", f"{a['Manifold']} {a['Reservoir']} comes first for water" if start == 0 else "Injection priority, continued",
+                   f"{len(prio)} groups. Score 0 to 100 from VoW, supported oil, pressure margin and VRR.{scope}",
+                   "A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates. "
+                   "Weights: " + ", ".join(f"{n} {PRIO_W[k_]}" for k_, n in PRIO_NAMES.items()) + ". " + basis)
+        for x, q in ((.5, part.iloc[:half]), (6.767, part.iloc[half:])):
+            if q.empty:
+                continue
+            box(sl, x, 1.75, 6.067, 4.56)
+            grid(sl, x + .1, 1.82, [.36, .52, 1.06, 1.03, .62, .58, .6, .5, .6], ["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil mbd", "VRR", "Deliv."],
+                 [[str(i + 1), r["CPS"], r["Manifold"], r["Reservoir"], (fmt(r["Score"], 0) + ("*" if r["Missing"] else ""), NAVY, True), fmt(r["VoW"], 3), fmt(r["Supported mbd"]), fmt(r["VRR"], 2), tint(r)]
+                  for i, r in q.iterrows()], rowh=.268, size=11, left=4, first=0)
+    prs.core_properties.title, prs.core_properties.author = "Rumaila pattern waterflood: Value of Water", ""
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+with deck_slot:
+    st.download_button("Create slides", functools.partial(build_deck, priority_groups()), "Rumaila_VoW_slides.pptx",
+                       "application/vnd.openxmlformats-officedocument.presentationml.presentation", type="primary", width="stretch", on_click="ignore",
+                       help="Builds an editable PowerPoint deck from the current data, target and filters.")
 
 
 {"Overview": page_overview, "CPS Ranking": page_cps, "VoW Map": page_map,
