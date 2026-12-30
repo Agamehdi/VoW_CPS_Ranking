@@ -94,6 +94,7 @@ FIELDS = {
     "Pattern": ["Pattern Name", "Pattern", "Pattern ID"],
     "Reservoir": ["Reservoir", "Reservoir Name", "Resevoir", "Resevoir Name", "Reservior", "Reservoir Type"],
     "Manifold": ["Manifold", "Manifold Name", "Injection Manifold", "Manifold ID"],
+    "PWRI": ["PWRI", "PWRI Name", "PWRI System", "PWRI Station"],  # optional
     "Oil": ["Produced Oil (stb)", "Produced Oil", "Oil Production (stb)", "Oil Volume"],
     "Water": ["Produced Water (stb)", "Produced Water", "Water Production (stb)"],
     "Injection": ["Injected Water (stb)", "Injected Water", "Water Injection (stb)", "Water Injected"],
@@ -105,7 +106,7 @@ FIELDS = {
     "RMT": ["RMT Target (stb)", "RMT Target"],
 }
 REQUIRED = ["Pattern", "Oil", "Water", "Injection"]
-TEXT_FIELDS = ("Pattern", "Reservoir", "Manifold")
+TEXT_FIELDS = ("Pattern", "Reservoir", "Manifold", "PWRI")
 RESERVOIRS = {"mishrif": "Mishrif", "mish": "Mishrif", "mainpay": "Main Pay", "mp": "Main Pay",
               "uppershale": "Upper Shale", "us": "Upper Shale", "nahrumr": "Nahr Umr", "nu": "Nahr Umr",
               "4thpay": "4th Pay", "fourthpay": "4th Pay", "4p": "4th Pay"}
@@ -142,6 +143,18 @@ def pattern_cps(name: str) -> str:
 def clean_manifold(v: object) -> str:
     m = re.fullmatch(r"CPS[\s_-]*(\d+)\s*[/\\]\s*([A-Z0-9-]+)", "" if pd.isna(v) else str(v).strip().upper())
     return f"CPS-{int(m.group(1))}/{m.group(2)}" if m else "Unmapped"
+
+
+def clean_pwri(v: object) -> str:
+    """PWRI1, pwri-1, 1 and 1.0 all give PWRI1. Empty cells and other text give no PWRI."""
+    m = re.fullmatch(r"(?:PWRI)?[\s_-]*0*([1-9]\d*)(?:\.0)?", "" if pd.isna(v) else str(v).strip().upper())
+    return f"PWRI{m.group(1)}" if m else ""
+
+
+def pwri_manifold(pwri: str, manifold: str) -> str:
+    """PWRI1 with CPS-1/SM01 = PWRI1-SM. Other manifolds keep their number: PWRI1-FM05."""
+    part = manifold.split("/")[-1]
+    return f"{pwri}-{'SM' if part == 'SM01' else part}"
 
 
 def well_key(v: object) -> str:
@@ -186,6 +199,7 @@ def standardise(raw: pd.DataFrame) -> pd.DataFrame:
     d["Reservoir"] = d["Reservoir"].map(reservoir_name)
     d["Manifold source"] = d["Manifold"].fillna("").astype(str)
     d["Manifold"] = d["Manifold"].map(clean_manifold)
+    d["PWRI"] = d["PWRI"].map(clean_pwri).astype(object)
     d["CPS"] = d["Pattern"].map(pattern_cps)
     d["Panel"] = d["Pattern"].str.extract(r"^([A-H])-C[PS]{2}", expand=False).fillna("")
     d["Well"] = d["Pattern"].map(pattern_well)
@@ -508,12 +522,15 @@ CEIL = bwi / min(bo.values())  # highest possible VoW: dry oil with the lowest B
 PRIO_NAMES = {"VoW": "VoW", "Margin": "Low pressure margin", "Supported mbd": "Supported oil", "VRR": "Low VRR"}
 BASES = ["Priority score", "VoW only"]
 ORDERS = ["CPS by CPS", "All manifolds together"]
-kept = st.session_state.setdefault("kept", {"basis": BASES[0], "order": ORDERS[0], "pw_VoW": 30, "pw_Margin": 30, "pw_Supported mbd": 25, "pw_VRR": 15})
+kept = st.session_state.setdefault("kept", {"basis": BASES[0], "order": ORDERS[0], "use_pwri": False, "hide_del": False, "pw_VoW": 30, "pw_Margin": 30, "pw_Supported mbd": 25, "pw_VRR": 15})
 for k_ in kept:
     if st.session_state.get(k_) is not None:
         kept[k_] = st.session_state[k_]
     else:
         st.session_state[k_] = kept[k_]
+HAS_PWRI = bool(base["PWRI"].ne("").any())
+USE_PWRI = HAS_PWRI and bool(kept["use_pwri"])  # no PWRI in the workbook: manifold names stay as they are
+SHOW_DEL = not kept["hide_del"]
 VOW_ONLY = kept["basis"] == BASES[1]
 PRIO_W = {k: (100 if k == "VoW" else 0) if VOW_ONLY else kept[f"pw_{k}"] for k in PRIO_NAMES}
 if not sum(PRIO_W.values()):
@@ -532,9 +549,28 @@ def scored(g: pd.DataFrame) -> pd.DataFrame:
     return g.sort_values(["Score", "VoW"], ascending=False).reset_index(drop=True)
 
 
+def ranking_logic(n: int) -> list[tuple[str, str]]:
+    """The ranking in three steps, in words that follow the current weights and order."""
+    used = [k for k in PRIO_NAMES if PRIO_W[k]]
+    why = {"VoW": "high VoW", "Margin": "low pressure above bubble point", "Supported mbd": "high supported oil (VoW × injection)", "VRR": "low VRR"}
+    words = [why[k] for k in used]
+    listed = " and ".join([", ".join(words[:-1]), words[-1]] if len(words) > 1 else words)
+    by_cps = kept["order"] == ORDERS[0]
+    return [
+        ("1. Compare", f"Each row is one CPS, manifold and reservoir. The {n} rows are ranked against each other. Water goes first to {listed}."),
+        ("2. Weight", f"{WEIGHT_TEXT}. The score is the {'rank' if len(used) == 1 else 'weighted average of these ranks'}, up to 100. Delivery is not in the score."),
+        ("3. Order", ("CPS are ranked first, with the same weights. Inside each CPS the highest score comes first, so 1.2 is the second row of the first CPS."
+                      if by_cps else "All rows are in one list, highest score first.") + " Equal scores: higher VoW first."),
+    ]
+
+
 def priority_groups() -> pd.DataFrame:
     g = roll(work, ["CPS", "Manifold", "Reservoir"], days, target)
     g = scored(g[g["VoW"].notna()].copy())
+    g["Shown"] = g["Manifold"]
+    if USE_PWRI:  # names only: groups and scores do not change
+        on = work[work["Injecting"]].groupby(["CPS", "Manifold", "Reservoir"])["PWRI"].agg(lambda v: v.iloc[0] if v.nunique() == 1 else "")
+        g["Shown"] = [pwri_manifold(on[k], k[1]) if on.get(k, "") and k[1] != "Unmapped" else k[1] for k in zip(g["CPS"], g["Manifold"], g["Reservoir"])]
     if kept["order"] == ORDERS[0]:  # CPS in ranking order, best group first inside each CPS
         g["C"] = g["CPS"].map(dict(zip(cps["CPS"], cps["Rank"])))
         g = g.sort_values(["C", "Score", "VoW"], ascending=[True, False, False]).reset_index(drop=True)
@@ -682,7 +718,7 @@ def page_cps():
     with a:
         card(f"{sel}: manifolds", "Same order as in the priority table",
              '<div class="halves">' + table(["Manifold", "Reservoir", "VoW", "Injection<br>mbd", "Delivered", "Oil behind<br>deficit, mbd"],
-                   [[escape(x["Manifold"]), escape(x["Reservoir"]), f"<b>{fmt(x['VoW'], 3)}</b>", fmt(x["Injection mbd"]),
+                   [[escape(x["Shown"]), escape(x["Reservoir"]), f"<b>{fmt(x['VoW'], 3)}</b>", fmt(x["Injection mbd"]),
                      pill(*status(x["Delivery"])) + f" {fmt(x['Delivery'] * 100, 0, '%')}", fmt(x["Oil on gap mbd"])] for _, x in m.iterrows()], left=3) + '</div>')
     with b:
         w = p[(p["Oil on gap mbd"] > 0)].nlargest(8, "Oil on gap mbd")
@@ -700,23 +736,27 @@ def priority():
     g = priority_groups()
     if g.empty:
         return
-    c1, c2 = st.columns([1, 1])
+    c1, c2, c3, c4 = st.columns([1.5, .8, 1.25, .9], vertical_alignment="bottom")
+    c3.toggle("PWRI names in Manifold", key="use_pwri", disabled=not HAS_PWRI,
+              help="Shows PWRI1-SM in place of CPS-1/SM01 where the workbook has a PWRI. Ranking does not change. The slides follow this choice."
+              if HAS_PWRI else "The workbook has no PWRI column, or it is empty. The manifold names are shown as they are.")
+    c4.toggle("Hide Delivered", key="hide_del", help="Hides the Delivered column in this table and on the priority slide.")
     c1.radio("Manifold table order", ORDERS, horizontal=True, key="order")
     n = c2.radio("Rows", ["All", "Top 10"], horizontal=True, key="prio_n")
     view = g.head(10) if n == "Top 10" else g
     area = st.container()
 
     def half(q):
-        return table(["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil<br>mbd", "Margin<br>psi", "VRR", "Delivered"],
-                     [[x["No"], escape(x["CPS"]), escape(x["Manifold"]), escape(x["Reservoir"]), f"<b>{fmt(x['Score'], 0)}{'*' if x['Missing'] else ''}</b>",
-                       fmt(x["VoW"], 3), fmt(x["Supported mbd"]), fmt(x["Margin"], 0), fmt(x["VRR"], 2),
-                       pill(fmt(x["Delivery"] * 100, 0, "%"), status(x["Delivery"])[1])] for _, x in q.iterrows()], left=4, classes={0: "rank"})
+        return table(["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil<br>mbd", "Margin<br>psi", "VRR"] + ["Delivered"] * SHOW_DEL,
+                     [[x["No"], escape(x["CPS"]), escape(x["Shown"]), escape(x["Reservoir"]), f"<b>{fmt(x['Score'], 0)}{'*' if x['Missing'] else ''}</b>",
+                       fmt(x["VoW"], 3), fmt(x["Supported mbd"]), fmt(x["Margin"], 0), fmt(x["VRR"], 2)]
+                      + ([pill(fmt(x["Delivery"] * 100, 0, "%"), status(x["Delivery"])[1])] if SHOW_DEL else []) for _, x in q.iterrows()], left=4, classes={0: "rank"})
     cut = (len(view) + 1) // 2
     with area:
         card("Water injection priority: CPS, manifold and reservoir",
              (f"Same CPS order as the ranking above; 1.2 = second manifold of the first CPS. " if kept["order"] == ORDERS[0] else "All manifolds in one list, highest score first. ")
-             + f"Ranked by: {WEIGHT_TEXT}. Score 0 to 100 compares the {len(g)} groups. Oil = supported oil. Margin = pressure above bubble point. "
-             "Delivered: red deficit, green on target, blue excess.",
+             + f"Ranked by: {WEIGHT_TEXT}. Score 0 to 100 compares the {len(g)} groups. Oil = supported oil. Margin = pressure above bubble point."
+             + (" Delivered: red deficit, green on target, blue excess." if SHOW_DEL else ""),
              f'<div class="halves">{half(view.iloc[:cut])}{half(view.iloc[cut:]) if len(view) > 1 else ""}</div>'
              + ('<div class="cs">* Pressure or VRR is missing; the score uses the remaining measures.</div>' if view["Missing"].any() else "")
              + '<div class="cs" style="margin:8px 0 0">A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates.</div>')
@@ -1634,17 +1674,23 @@ def build_deck(prio: pd.DataFrame) -> bytes:
         part = prio.iloc[start:start + 30]
         half = (len(part) + 1) // 2
         a = prio.iloc[0]
-        sl = slide("Water injection priority", f"{a['Manifold']} {a['Reservoir']} comes first for water" if start == 0 else "Injection priority, continued",
-                   ("Same CPS order as the CPS ranking. " if kept["order"] == ORDERS[0] else "") + f"Ranked by: {WEIGHT_TEXT}.{scope}",
-                   "A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates. "
-                   f"Ranked by: {WEIGHT_TEXT}. " + basis)
+        top = f"{a['CPS']} {a['Shown']}" if a["Shown"] != a["Manifold"] else a["Shown"]
+        logic = ranking_logic(len(prio))
+        sl = slide("Water injection priority", f"{top} {a['Reservoir']} comes first" if start == 0 else "Injection priority, continued",
+                   (f"Delivered = share of the {target_name}: red below 95%, green 95 to 105%, blue above." if SHOW_DEL else f"{len(prio)} groups with injection.") + scope,
+                   "How the ranking works. " + " ".join(f"{h}: {b}" for h, b in logic)
+                   + " A screening order. Check injectivity, fracture pressure, well integrity and manifold capacity before changing rates. " + basis, legend=False)
         for x, q in ((.5, part.iloc[:half]), (6.767, part.iloc[half:])):
             if q.empty:
                 continue
-            box(sl, x, 1.75, 6.067, 4.56)
-            grid(sl, x + .1, 1.82, [.5, .52, 1.04, 1.0, .57, .58, .58, .48, .6], ["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil mbd", "VRR", "Deliv."],
-                 [[r["No"], r["CPS"], r["Manifold"], r["Reservoir"], (fmt(r["Score"], 0) + ("*" if r["Missing"] else ""), NAVY, True), fmt(r["VoW"], 3), fmt(r["Supported mbd"]), fmt(r["VRR"], 2), tint(r)]
-                  for i, r in q.iterrows()], rowh=.268, size=11, left=4, first=0)
+            box(sl, x, 1.27, 6.067, 4.56)
+            grid(sl, x + .1, 1.34, [.46, .52, 1.04, .98, .57, .57, .56, .48, .69], ["", "CPS", "Manifold", "Reservoir", "Score", "VoW", "Oil mbd", "VRR", "Deliv." if SHOW_DEL else "Margin psi"],
+                 [[r["No"], r["CPS"], r["Shown"], r["Reservoir"], (fmt(r["Score"], 0) + ("*" if r["Missing"] else ""), NAVY, True), fmt(r["VoW"], 3), fmt(r["Supported mbd"]), fmt(r["VRR"], 2),
+                   tint(r) if SHOW_DEL else fmt(r["Margin"], 0)] for i, r in q.iterrows()], rowh=.268, size=11, left=4, first=0)
+        box(sl, .5, 5.93, 12.333, 1.03, BAND, .08, False, "Ranking logic")
+        for i, (h, b) in enumerate(logic):
+            text(sl, .66 + i * 4.07, 5.98, 3.87, .2, h, 11.5, NAVY, True, HEAD)
+            text(sl, .66 + i * 4.07, 6.2, 3.87, .72, b + (" * = a measure is missing." if i == 1 and prio["Missing"].any() else ""), 11)
     prs.core_properties.title, prs.core_properties.author = "Rumaila pattern waterflood: Value of Water", ""
     out = io.BytesIO()
     prs.save(out)
